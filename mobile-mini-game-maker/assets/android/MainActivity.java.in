@@ -1,0 +1,216 @@
+package __APP_ID__;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.content.pm.PackageInfo;
+import android.content.res.Configuration;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+import android.widget.Toast;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Map;
+import org.json.JSONObject;
+
+/** Offline game container. Only the packaged HTTPS asset is served, with no Internet permission. */
+public final class MainActivity extends Activity {
+    static final String GAME_URL = "https://appassets.androidplatform.net/assets/index.html";
+    static final int IMPORT_SAVE = 101, EXPORT_SAVE = 102;
+    WebView game;
+    FrameLayout root;
+    ValueCallback<Uri[]> fileCallback;
+    String exportPayload;
+    boolean exitDialogOpen;
+
+    @Override public void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        root = new FrameLayout(this);
+        root.setBackgroundColor(Color.rgb(246,243,236));
+        setContentView(root);
+        game = new WebView(this);
+        game.setBackgroundColor(Color.rgb(246,243,236));
+        root.addView(game,new FrameLayout.LayoutParams(-1,-1));
+        WebSettings settings = game.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(true); // Android system file picker supplies JSON save URIs.
+        settings.setAllowFileAccessFromFileURLs(false);
+        settings.setAllowUniversalAccessFromFileURLs(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        settings.setSupportMultipleWindows(false);
+        settings.setJavaScriptCanOpenWindowsAutomatically(false);
+        settings.setMediaPlaybackRequiresUserGesture(true);
+        settings.setTextZoom(100);
+        game.addJavascriptInterface(new SaveBridge(),"AndroidGame");
+        game.setWebViewClient(new WebViewClient() {
+            @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                // Embedded map and portrait images are data: resources, not network requests.
+                if ("data".equals(request.getUrl().getScheme())) return null;
+                if (GAME_URL.equals(request.getUrl().toString()) && "GET".equals(request.getMethod())) {
+                    try {
+                        Map<String,String> headers = new HashMap<>();
+                        headers.put("Cache-Control","no-cache");
+                        headers.put("X-Content-Type-Options","nosniff");
+                        return new WebResourceResponse("text/html","UTF-8",200,"OK",headers,getAssets().open("index.html"));
+                    } catch(Exception error) { return denied(); }
+                }
+                return denied();
+            }
+            @Override public boolean shouldOverrideUrlLoading(WebView view,WebResourceRequest request) {
+                return !GAME_URL.equals(request.getUrl().toString());
+            }
+            @Override public boolean shouldOverrideUrlLoading(WebView view,String url) {
+                return !GAME_URL.equals(url);
+            }
+        });
+        game.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onShowFileChooser(WebView view,ValueCallback<Uri[]> callback,FileChooserParams params) {
+                if (fileCallback != null) fileCallback.onReceiveValue(null);
+                fileCallback = callback;
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,false);
+                try { startActivityForResult(intent,IMPORT_SAVE); }
+                catch(Exception error) { fileCallback.onReceiveValue(null); fileCallback=null; message("手机没有可用的文件选择器。"); }
+                return true;
+            }
+        });
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            root.setOnApplyWindowInsetsListener((v,insets) -> {
+                android.graphics.Insets safe = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                v.setPadding(safe.left,safe.top,safe.right,safe.bottom);
+                return insets;
+            });
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0, () -> confirmExit());
+        }
+        immersive();
+        PackageInfo web = WebView.getCurrentWebViewPackage();
+        int major = 0;
+        try { major = Integer.parseInt(web.versionName.split("\\.")[0]); } catch(Exception ignored) {}
+        if (major > 0 && major < __MIN_WEBVIEW__) {
+            new AlertDialog.Builder(this).setTitle("需要更新手机网页组件")
+                .setMessage("当前 Android System WebView 版本较旧，可能无法显示地图和动画。请先在手机应用商店更新 Android System WebView 或 Chrome，再打开游戏。")
+                .setPositiveButton("尝试打开",(d,w) -> loadGame())
+                .setNegativeButton("退出",(d,w) -> finish()).show();
+        } else { loadGame(); }
+    }
+
+    void loadGame() {
+        try (InputStream input = getAssets().open("index.html"); ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            byte[] buffer = new byte[16384];
+            int count;
+            while ((count=input.read(buffer)) != -1) output.write(buffer,0,count);
+            // Stable HTTPS origin preserves localStorage, with no top-level HTTP fetch at startup.
+            game.loadDataWithBaseURL(GAME_URL,new String(output.toByteArray(),StandardCharsets.UTF_8),"text/html","UTF-8",GAME_URL);
+        } catch(Exception error) {
+            new AlertDialog.Builder(this).setTitle("游戏资源读取失败").setMessage("请重新打开游戏；如仍有问题，请重新安装安装包。").setPositiveButton("关闭",(d,w) -> finish()).show();
+        }
+    }
+
+    static WebResourceResponse denied() {
+        return new WebResourceResponse("text/plain","UTF-8",403,"Forbidden",new HashMap<String,String>(),new ByteArrayInputStream(new byte[0]));
+    }
+
+    public final class SaveBridge {
+        @JavascriptInterface public void saveGame(final String json,final String ignoredName) {
+            if (json == null || json.length() > 5*1024*1024) return;
+            try { new JSONObject(json); } catch(Exception ignored) { return; }
+            runOnUiThread(() -> {
+                if (!GAME_URL.equals(game.getUrl()) || exportPayload != null) return;
+                exportPayload = json;
+                Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("application/json");
+                intent.putExtra(Intent.EXTRA_TITLE,"游戏_存档_"+System.currentTimeMillis()+".json");
+                try { startActivityForResult(intent,EXPORT_SAVE); }
+                catch(Exception error) { exportPayload=null; message("无法打开存档保存窗口。"); }
+            });
+        }
+    }
+
+    @Override protected void onActivityResult(int requestCode,int resultCode,Intent data) {
+        super.onActivityResult(requestCode,resultCode,data);
+        if (requestCode == IMPORT_SAVE && fileCallback != null) {
+            Uri selected = resultCode == RESULT_OK && data != null ? data.getData() : null;
+            fileCallback.onReceiveValue(selected == null ? null : new Uri[]{selected});
+            fileCallback=null;
+        }
+        if (requestCode == EXPORT_SAVE) {
+            final String payload = exportPayload;
+            exportPayload=null;
+            if (resultCode != RESULT_OK || data == null || data.getData() == null || payload == null) return;
+            final Uri uri = data.getData();
+            new Thread(() -> {
+                try (OutputStream output = getContentResolver().openOutputStream(uri,"wt")) {
+                    if (output == null) throw new java.io.IOException("No output stream");
+                    output.write(payload.getBytes(StandardCharsets.UTF_8));
+                    runOnUiThread(() -> message("存档已保存，可通过聊天软件发送。"));
+                } catch(Exception error) { runOnUiThread(() -> message("存档保存失败，请重新导出。")); }
+            },"save-export").start();
+        }
+    }
+
+    void message(String text) { Toast.makeText(this,text,Toast.LENGTH_LONG).show(); }
+    void immersive() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController ctl = getWindow().getInsetsController();
+            if (ctl != null) {
+                ctl.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                ctl.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        }
+    }
+    void confirmExit() {
+        if (exitDialogOpen) return;
+        exitDialogOpen=true;
+        new AlertDialog.Builder(this).setTitle("退出游戏？")
+            .setMessage("已完成的操作会自动保存在这台手机。下次可使用游戏内的继续或导入功能恢复已保存的状态。")
+            .setPositiveButton("退出",(d,w) -> finish())
+            .setNegativeButton("继续游戏",(d,w) -> immersive())
+            .setOnDismissListener(d -> exitDialogOpen=false).show();
+    }
+    @Override public void onBackPressed() { confirmExit(); }
+    @Override public void onConfigurationChanged(Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        // Keep this WebView and its live dice/movement state; only update geometry.
+        root.requestApplyInsets();
+        game.requestLayout();
+        game.invalidate();
+        game.evaluateJavascript("globalThis.MiniGameMobile?.refresh()",null);
+        immersive();
+    }
+    @Override public void onWindowFocusChanged(boolean focused) { super.onWindowFocusChanged(focused);if(focused)immersive(); }
+    @Override protected void onPause() { if(game!=null){game.onPause();game.pauseTimers();}super.onPause(); }
+    @Override protected void onResume() { super.onResume();if(game!=null){game.onResume();game.resumeTimers();}immersive(); }
+    @Override protected void onDestroy() {
+        if (fileCallback!=null) fileCallback.onReceiveValue(null);
+        if (game!=null) { game.removeJavascriptInterface("AndroidGame");root.removeView(game);game.destroy(); }
+        super.onDestroy();
+    }
+}

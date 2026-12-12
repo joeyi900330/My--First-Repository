@@ -1,0 +1,156 @@
+import UIKit
+import WebKit
+import UniformTypeIdentifiers
+
+private let gameURL = URL(string: "minigame://game/index.html")!
+private let storageKeys: [String] = __STORAGE_KEYS__
+private let maximumSaveBytes = 5 * 1024 * 1024
+
+private func isLocal(_ url: URL?) -> Bool {
+    url?.scheme == "minigame" && url?.host == "game" && url?.path == "/index.html"
+}
+
+final class LocalGameSchemeHandler: NSObject, WKURLSchemeHandler {
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        guard isLocal(task.request.url),
+              let file = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "Web"),
+              let data = try? Data(contentsOf: file) else {
+            task.didFailWithError(NSError(domain: "MiniGame", code: 404)); return
+        }
+        task.didReceive(URLResponse(url: gameURL, mimeType: "text/html", expectedContentLength: data.count,
+                                   textEncodingName: "utf-8"))
+        task.didReceive(data)
+        task.didFinish()
+    }
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) { }
+}
+
+private final class WeakGameMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var owner: GameViewController?
+    init(owner: GameViewController) { self.owner = owner }
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        owner?.receive(message)
+    }
+}
+
+final class GameViewController: UIViewController, WKNavigationDelegate, UIDocumentPickerDelegate {
+    private var webView: WKWebView!
+    override var prefersStatusBarHidden: Bool { true }
+    override var prefersHomeIndicatorAutoHidden: Bool { true }
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        UIDevice.current.userInterfaceIdiom == .pad ? .all : .allButUpsideDown
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = UIColor(red: 0.965, green: 0.953, blue: 0.925, alpha: 1)
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .default()
+        configuration.setURLSchemeHandler(LocalGameSchemeHandler(), forURLScheme: "minigame")
+        let messages = WKUserContentController()
+        let weakHandler = WeakGameMessageHandler(owner: self)
+        for name in ["persistSave", "exportSave", "importSave"] { messages.add(weakHandler, name: name) }
+        // Back up the same engine JSON in app-owned preferences, independent of WebKit's origin storage.
+        var values: [String: Any] = [:]
+        for key in storageKeys {
+            if let value = UserDefaults.standard.string(forKey: key) { values[key] = value }
+            else { values[key] = NSNull() }
+        }
+        let seedData = (try? JSONSerialization.data(withJSONObject: values)) ?? Data("{}".utf8)
+        let seed = String(decoding: seedData, as: UTF8.self)
+        let storageScript = """
+        (()=>{const values=\(seed),allowed=Object.keys(values);
+          window.MiniGameStorage={getItem:key=>typeof values[key]==='string'?values[key]:null,
+          setItem:(key,json)=>{if(allowed.includes(key)){values[key]=String(json);
+            window.webkit.messageHandlers.persistSave.postMessage({key:key,value:values[key]});}}};})();
+        """
+        messages.addUserScript(WKUserScript(source: storageScript, injectionTime: .atDocumentStart,
+                                           forMainFrameOnly: true))
+        configuration.userContentController = messages
+        webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.navigationDelegate = self
+        webView.isOpaque = false
+        webView.backgroundColor = view.backgroundColor
+        webView.scrollView.backgroundColor = view.backgroundColor
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(webView)
+        NSLayoutConstraint.activate([
+            webView.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+            webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor)
+        ])
+        webView.load(URLRequest(url: gameURL))
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        // Retain this WKWebView and current dice/walk state when UIKit rotates or resizes it.
+        webView?.evaluateJavaScript("globalThis.MiniGameMobile?.refresh()", completionHandler: nil)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        decisionHandler(isLocal(action.request.url) ? .allow : .cancel)
+    }
+
+    private func validSave(_ raw: String) -> Data? {
+        let data = Data(raw.utf8)
+        guard data.count <= maximumSaveBytes,
+              let _ = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return data
+    }
+
+    fileprivate func receive(_ message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame, isLocal(webView.url) else { return }
+        if message.name == "persistSave", let body = message.body as? [String: Any],
+           let key = body["key"] as? String, let raw = body["value"] as? String {
+            if storageKeys.contains(key), validSave(raw) != nil {
+                UserDefaults.standard.set(raw, forKey: key)
+            }
+        } else if message.name == "importSave" {
+            guard presentedViewController == nil else { return }
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.json], asCopy: true)
+            picker.allowsMultipleSelection = false
+            picker.delegate = self
+            present(picker, animated: true)
+        } else if message.name == "exportSave", let body = message.body as? [String: Any],
+                  let raw = body["json"] as? String, let data = validSave(raw) {
+            guard presentedViewController == nil else { return }
+            do {
+                let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let url = folder.appendingPathComponent("游戏-存档.json")
+                try data.write(to: url, options: .atomic)
+                let picker = UIDocumentPickerViewController(forExporting: [url], asCopy: true)
+                present(picker, animated: true)
+            } catch { showError("无法生成存档，请稍后重试。") }
+        }
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let url = urls.first else { return }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard size <= maximumSaveBytes else { showError("存档大于5MB，请检查文件。"); return }
+            let data = try Data(contentsOf: url)
+            guard data.count <= maximumSaveBytes, let raw = String(data: data, encoding: .utf8) else {
+                showError("无法读取这个存档，请选择游戏导出的JSON文件。"); return
+            }
+            webView.callAsyncJavaScript("await window.MiniGameNative.importSave(json)", arguments: ["json": raw],
+                                       in: nil, in: .page) { [weak self] result in
+                if case .failure = result { self?.showError("导入未完成，请重新选择存档。") }
+            }
+        } catch { showError("无法读取所选文件，请重试。") }
+    }
+
+    private func showError(_ message: String) {
+        let alert = UIAlertController(title: "__GAME_NAME__", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "知道了", style: .default))
+        if presentedViewController == nil { present(alert, animated: true) }
+        else { dismiss(animated: true) { [weak self] in self?.present(alert, animated: true) } }
+    }
+}

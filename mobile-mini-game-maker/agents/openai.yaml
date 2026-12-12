@@ -1,0 +1,4 @@
+interface:
+  display_name: "手机小游戏制作"
+  short_description: "从玩法策划到手机适配、角色素材、安卓打包和苹果工程交付"
+  default_prompt: "使用 $mobile-mini-game-maker（手机小游戏制作）帮我开发或升级一款手机小游戏，沿用已确认需求并交付可试玩版本。"
